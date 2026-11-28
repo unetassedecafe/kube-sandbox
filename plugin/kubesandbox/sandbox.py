@@ -72,16 +72,51 @@ class SandboxClient:
         }
 
     def create(self, name: str, *, ttl_seconds: int | None = None) -> Claim:
-        """Create a claim and wait for its pod. ``AlreadyExists`` (409) means reuse it."""
+        """Create a claim and wait for its pod. ``AlreadyExists`` (409) means reuse it.
+
+        A claim that is being deleted is never reused: its pod goes away a moment later, and the
+        caller would cache a dead pod. Wait for the deletion to finish, then create a new claim.
+        """
         name = _clean_name(name)
         path = f"{CLAIM_API}/namespaces/{self.namespace}/sandboxclaims"
+        body = self.claim_body(name, ttl_seconds)
         try:
-            obj = self.client.call("POST", path, body=self.claim_body(name, ttl_seconds), timeout=30)
+            obj = self.client.call("POST", path, body=body, timeout=30)
         except ApiError as exc:
             if exc.status != 409:
                 raise
             obj = self.client.call("GET", f"{path}/{name}")
+            if _being_deleted(obj):
+                self._wait_gone(name)
+                obj = self.client.call("POST", path, body=body, timeout=30)
         return self.wait(name, obj)
+
+    def _wait_gone(self, name: str) -> None:
+        path = f"{CLAIM_API}/namespaces/{self.namespace}/sandboxclaims/{_clean_name(name)}"
+        deadline = time.monotonic() + self.start_timeout
+        while True:
+            try:
+                self.client.call("GET", path, timeout=10)
+            except ApiError as exc:
+                if exc.not_found:
+                    return
+                raise
+            if time.monotonic() >= deadline:
+                raise ApiError(0, f"sandbox claim {name} was still being deleted after {self.start_timeout:.0f}s")
+            time.sleep(0.5)
+
+    def current_sandbox(self, name: str) -> str | None:
+        """The pod a live claim points at; None when the claim is gone or being deleted. No wait."""
+        path = f"{CLAIM_API}/namespaces/{self.namespace}/sandboxclaims/{_clean_name(name)}"
+        try:
+            obj = self.client.call("GET", path, timeout=10)
+        except ApiError as exc:
+            if exc.not_found:
+                return None
+            raise
+        if _being_deleted(obj):
+            return None
+        return ((obj.get("status") or {}).get("sandbox") or {}).get("name")
 
     def get(self, name: str) -> Claim | None:
         path = f"{CLAIM_API}/namespaces/{self.namespace}/sandboxclaims/{_clean_name(name)}"
@@ -197,6 +232,10 @@ class SandboxClient:
         self.client.exec_ws(PodTarget(claim.namespace, claim.sandbox, self.container),
                             ["bash", "-c", f"setsid bash -c {_q(script)} </dev/null >/dev/null 2>&1 &"], timeout=30)
         return Submitted(out, status)
+
+
+def _being_deleted(obj: dict) -> bool:
+    return bool((obj.get("metadata") or {}).get("deletionTimestamp"))
 
 
 def _q(value: str) -> str:

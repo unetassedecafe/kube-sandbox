@@ -27,6 +27,30 @@ log = logging.getLogger(__name__)
 NAME = "kube-sandbox"
 DEFAULT_HOME = "/root"
 
+# Hermes can hold several environment objects for one task at the same time: the terminal's cached
+# one, plus short-lived ones built by other code paths and torn down (or garbage-collected, which
+# calls cleanup()) on their own schedule. The claim name derives from the task id, so they all share
+# one SandboxClaim. Count the holders in this process and let only the last one delete the claim:
+# otherwise a short-lived object deletes the VM under the terminal that still uses it.
+_CLAIM_HOLDERS: dict[str, int] = {}
+_CLAIM_HOLDERS_LOCK = threading.Lock()
+
+
+def _hold_claim(name: str) -> None:
+    with _CLAIM_HOLDERS_LOCK:
+        _CLAIM_HOLDERS[name] = _CLAIM_HOLDERS.get(name, 0) + 1
+
+
+def _release_claim(name: str) -> bool:
+    """Drop one holder of *name*; True when it was the last one (the caller may delete the claim)."""
+    with _CLAIM_HOLDERS_LOCK:
+        left = _CLAIM_HOLDERS.get(name, 0) - 1
+        if left > 0:
+            _CLAIM_HOLDERS[name] = left
+            return False
+        _CLAIM_HOLDERS.pop(name, None)
+        return True
+
 
 def _cfg(*keys, default=None):
     """Read ``terminal.*`` from the live config without caching it: settings change between turns."""
@@ -132,9 +156,31 @@ class KubeSandboxEnvironment(BaseEnvironment):
             if self._claim is not None:
                 return self._claim
             self._claim = self.client().create(self.task_id or "default")
+            _hold_claim(self._claim.name)
             log.info("kube-sandbox: claim %s -> pod %s", self._claim.name, self._claim.sandbox)
             self._seed_secrets()
             return self._claim
+
+    def _is_stale(self, claim) -> bool:
+        """True when *claim* no longer names a live pod: the claim is gone, being deleted, or now
+        points at another pod. A failed lookup is not proof, so it answers False."""
+        try:
+            return self.client().current_sandbox(claim.name) != claim.sandbox
+        except Exception:
+            log.debug("kube-sandbox: could not check claim %s", claim.name, exc_info=True)
+            return False
+
+    def _reclaim(self, stale):
+        """Forget *stale* and claim again: same claim name, a fresh pod from the warm pool."""
+        with self._lock:
+            if self._claim == stale:
+                self._claim = None
+                _release_claim(stale.name)  # the claim is already gone: drop the hold, delete nothing
+        claim = self.claim()
+        mark = getattr(self, "_mark_recreated", None)
+        if callable(mark):
+            mark()  # tells the model that files and background processes of the old VM are gone
+        return claim
 
     @property
     def home(self) -> str:
@@ -150,7 +196,23 @@ class KubeSandboxEnvironment(BaseEnvironment):
         data = stdin_data.encode() if stdin_data is not None else None
 
         def run() -> tuple[str, int]:
-            out, rc = self.client().exec(claim, argv, timeout=float(timeout), stdin_data=data)
+            nonlocal claim
+            try:
+                out, rc = self.client().exec(claim, argv, timeout=float(timeout), stdin_data=data)
+            except Exception as exc:
+                # The pod can disappear under a cached claim (claim deleted elsewhere, node loss).
+                # Without this check every later command fails at once with exit 1 and no output.
+                if not self._is_stale(claim):
+                    raise
+                log.warning("kube-sandbox: pod %s of claim %s is gone (%s); claiming a new one",
+                            claim.sandbox, claim.name, exc)
+                claim = self._reclaim(claim)
+                # An API refusal (status set) means the exec never started, so a retry cannot run the
+                # command twice. A transport failure (status 0) may have run it: report it, the
+                # next command uses the new pod.
+                if not getattr(exc, "status", 0):
+                    raise
+                out, rc = self.client().exec(claim, argv, timeout=float(timeout), stdin_data=data)
             return out.decode("utf-8", "replace"), int(rc)
 
         return _ThreadedProcessHandle(run)
@@ -207,15 +269,25 @@ class KubeSandboxEnvironment(BaseEnvironment):
 
     # -- teardown ----------------------------------------------------------
     def cleanup(self):
-        """Destroy the VM. Already gone is success; a claim that may still be alive raises."""
-        claim = self._claim
-        if claim is None or self._client is None:
-            return
-        try:
-            self._client.remove(claim.name)
+        """Destroy the VM if no other environment of this process still holds its claim.
+
+        Already gone is success; a claim that may still be alive raises.
+        """
+        with self._lock:
+            claim = self._claim
+            if claim is None or self._client is None:
+                return
             self._claim = None
-        except Exception as exc:
-            raise RuntimeError(f"sandbox claim {claim.name} may still be alive: {exc}") from exc
+            if not _release_claim(claim.name):
+                log.info("kube-sandbox: claim %s is still used by another environment; keeping it",
+                         claim.name)
+                return
+            try:
+                self._client.remove(claim.name)
+            except Exception as exc:
+                self._claim = claim
+                _hold_claim(claim.name)
+                raise RuntimeError(f"sandbox claim {claim.name} may still be alive: {exc}") from exc
 
 
 class KubeSandboxProvider(TerminalEnvironmentProvider):
