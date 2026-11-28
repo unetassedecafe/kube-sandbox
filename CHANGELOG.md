@@ -4,6 +4,18 @@ All notable changes to the kube-sandbox Hermes terminal backend plugin.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-11-28
+
+### Fixed
+- Several environment objects of one task share one SandboxClaim. The plugin now counts them, and
+  only the last one deletes the claim on cleanup. Before, a short-lived environment deleted the VM
+  under the terminal that still used it.
+- A command on a pod that is gone (claim deleted, being deleted, or moved to another pod) now claims
+  a new pod and runs again if the exec never started. The result carries `environment_recreated`.
+  Before, every later command failed at once with exit 1 and no output.
+- `create()` no longer reuses a claim that is being deleted. It waits for the deletion to finish,
+  then creates a new claim.
+
 ## [0.2.2] - 2026-11-24
 
 ### Fixed

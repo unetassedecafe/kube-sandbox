@@ -15,12 +15,23 @@ class FakeClient:
         self.raw = []     # (claim, argv, stdin)
         self.removed = []
         self.replies = {}
+        self.generation = 0
+        self.live = {}        # claim name -> pod the cluster currently gives it
+        self.exec_errors = [] # exceptions the next exec calls raise, in order
 
     def create(self, name):
         from kubesandbox.sandbox import Claim
-        return Claim("sandboxes", name, f"pod-{name}", "dev")
+        if name not in self.live:
+            self.generation += 1
+            self.live[name] = f"pod-{name}-{self.generation}"
+        return Claim("sandboxes", name, self.live[name], "dev")
+
+    def current_sandbox(self, name):
+        return self.live.get(name)
 
     def exec(self, claim, command, timeout=120, stdin_data=None):
+        if self.exec_errors:
+            raise self.exec_errors.pop(0)
         script = command[-1] if len(command) == 3 and command[:2] == ["bash", "-c"] else " ".join(command)
         self.raw.append((claim, command, stdin_data))
         self.execs.append((claim, script))
@@ -31,6 +42,7 @@ class FakeClient:
 
     def remove(self, name):
         self.removed.append(name)
+        self.live.pop(name, None)
         return True
 
 
@@ -151,3 +163,59 @@ def test_is_available_and_probe_never_touch_the_network(env_mod, monkeypatch):
     assert p.probe() == ("ready", "")
     monkeypatch.setattr(env_mod.os.path, "exists", lambda path: False)
     assert p.is_available() is False and p.probe()[0] == "needs_setup"
+
+
+def test_a_second_environment_on_the_same_task_does_not_delete_the_shared_claim(env_mod):
+    # Hermes can build a short-lived environment for a task whose terminal environment is still
+    # cached: tearing the short-lived one down must not delete the VM under the terminal.
+    client = FakeClient()
+    terminal = env_mod.KubeSandboxEnvironment(cwd="/root", timeout=30, task_id="task-1",
+                                              client_factory=lambda: client)
+    other = env_mod.KubeSandboxEnvironment(cwd="/root", timeout=30, task_id="task-1",
+                                           client_factory=lambda: client)
+    terminal.execute("true")
+    other.execute("true")
+    other.cleanup()
+    assert client.removed == []
+    assert terminal.execute("echo still-here")["returncode"] == 0
+    terminal.cleanup()
+    assert client.removed == ["task-1"]
+
+
+def test_a_vanished_pod_is_replaced_and_the_command_retried(env_mod, fake_env):
+    from kubesandbox.protocol import ApiError
+    env, client = fake_env
+    env.execute("true")
+    first = env._claim
+    client.live.pop("task-1")                         # the claim was deleted behind our back
+    client.exec_errors.append(ApiError(404, 'pods "x" not found'))
+    client.replies["echo hi"] = (b"hi\n", 0)
+    out = env.execute("echo hi")
+    assert out["returncode"] == 0 and "hi" in out["output"]
+    assert out.get("environment_recreated") is True
+    assert env._claim.sandbox != first.sandbox and env._claim.name == first.name
+    assert client.removed == []                       # nothing to delete: the old claim is gone
+
+
+def test_an_exec_error_on_a_live_pod_is_not_retried(fake_env):
+    from kubesandbox.protocol import ApiError
+    env, client = fake_env
+    env.execute("true")
+    first = env._claim
+    client.exec_errors.append(ApiError(500, "boom"))
+    out = env.execute("echo hi")
+    assert out["returncode"] != 0
+    assert env._claim == first
+
+
+def test_a_transport_failure_on_a_vanished_pod_is_not_rerun_but_heals(fake_env):
+    from kubesandbox.protocol import ApiError
+    env, client = fake_env
+    env.execute("true")
+    first = env._claim
+    client.live.pop("task-1")
+    client.exec_errors.append(ApiError(0, "connection reset"))
+    out = env.execute("touch /tmp/once")
+    assert out["returncode"] != 0                     # may have run on the old pod: not replayed
+    assert env._claim.sandbox != first.sandbox
+    assert env.execute("true")["returncode"] == 0
